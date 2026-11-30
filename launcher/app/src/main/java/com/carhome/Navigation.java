@@ -1,7 +1,16 @@
 package com.carhome;
 
+import android.content.Intent;
+import android.net.Uri;
 import android.app.Activity;
 import android.location.Location;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
+import android.os.Build;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -75,6 +84,10 @@ final class Navigation {
     private int routeRequests;
     private boolean routing;
     private Runnable pendingSearch;
+    private TextToSpeech tts;
+    private boolean ttsReady;
+    private int spokenStage = -1;
+    private int spokenManeuver = -1;
 
     Navigation(Activity activity, MapView map, Listener listener) {
         this.activity = activity;
@@ -123,6 +136,7 @@ final class Navigation {
         instruction = activity.findViewById(R.id.nav_instruction);
         summary = activity.findViewById(R.id.nav_summary);
         activity.findViewById(R.id.nav_end).setOnClickListener(v -> end());
+        initTts();
     }
 
     void openSearch() {
@@ -188,6 +202,11 @@ final class Navigation {
         handler.removeCallbacksAndMessages(null);
         router.close();
         places.close();
+        if (tts != null) {
+            tts.stop();
+            tts.shutdown();
+            tts = null;
+        }
     }
 
     private void scheduleSearch(long delay) {
@@ -203,10 +222,12 @@ final class Navigation {
             double lon = here != null ? here.getLongitude() : 0;
             places.search(query, lat, lon, (q, found, failed) -> {
                 if (!q.equals(field.getText().toString().trim())) return;
+                List<Places.Place> list = new ArrayList<>(found);
+                list.add(new Places.Place(q, "Cari di Google Maps", lat, lon, true));
                 if (failed) status.setText(R.string.search_failed);
-                else if (found.isEmpty()) status.setText(R.string.search_none);
+                else if (found.isEmpty()) status.setText("Tidak ada di peta bawaan — ketuk opsi di bawah untuk Google Maps");
                 else status.setText("");
-                adapter.show(found, false);
+                adapter.show(list, false);
             });
         };
         handler.postDelayed(pendingSearch, delay);
@@ -229,6 +250,21 @@ final class Navigation {
     }
 
     private void choose(Places.Place place) {
+        if (place.external) {
+            closeSearch();
+            String encoded = Uri.encode(place.name);
+            Uri uri = (place.lat != 0 || place.lon != 0)
+                    ? Uri.parse(String.format(Locale.US, "geo:%.5f,%.5f?q=%s", place.lat, place.lon, encoded))
+                    : Uri.parse("geo:0,0?q=" + encoded);
+            Intent mapIntent = new Intent(Intent.ACTION_VIEW, uri);
+            mapIntent.setPackage("com.google.android.apps.maps");
+            try {
+                activity.startActivity(mapIntent);
+            } catch (Exception e) {
+                activity.startActivity(new Intent(Intent.ACTION_VIEW, uri));
+            }
+            return;
+        }
         places.remember(place);
         closeSearch();
         destination = place;
@@ -283,6 +319,8 @@ final class Navigation {
         preview.setVisibility(View.GONE);
         banner.setVisibility(View.VISIBLE);
         map.followHeadingUp();
+        spokenManeuver = -1;
+        spokenStage = -1;
         if (here != null) onLocation(here);
     }
 
@@ -291,6 +329,7 @@ final class Navigation {
         turn.setImageResource(R.drawable.t_destination);
         distance.setText(R.string.arrived);
         instruction.setText(destination != null ? destination.name : "");
+        speak("Anda telah tiba di tujuan");
         summary.setText("");
         handler.postDelayed(this::end, ARRIVED_SHOWN_MS);
     }
@@ -313,7 +352,10 @@ final class Navigation {
         Route.Maneuver next = route.maneuvers.get(p.next);
         turn.setImageResource(Route.icon(next.type));
         distance.setText(formatDistance(p.toNext));
-        if (!routing) instruction.setText(next.instruction);
+        if (!routing) {
+            instruction.setText(next.instruction);
+            checkVoicePrompt(p, next);
+        }
         String eta = DateFormat.getTimeFormat(activity).format(new Date(System.currentTimeMillis() + (long) (p.remainingSeconds * 1000)));
         summary.setText(activity.getString(R.string.drive_summary, CarLocation.speedKmh(location), eta,
                 formatDuration(p.remainingSeconds), formatDistance(p.remainingMetres)));
@@ -328,8 +370,8 @@ final class Navigation {
 
     static String formatDuration(double seconds) {
         long minutes = Math.max(1, Math.round(seconds / 60));
-        if (minutes < 60) return minutes + " min";
-        return minutes / 60 + " h " + minutes % 60 + " min";
+        if (minutes < 60) return minutes + " mnt";
+        return minutes / 60 + " jam " + minutes % 60 + " mnt";
     }
 
     private final class PlaceAdapter extends BaseAdapter {
@@ -366,13 +408,64 @@ final class Navigation {
             ((TextView) v.findViewById(R.id.place_name)).setText(p.name);
             ((TextView) v.findViewById(R.id.place_detail)).setText(p.detail);
             String away = "";
-            if (here != null) {
+            if (!p.external && here != null) {
                 float[] d = new float[1];
                 Location.distanceBetween(here.getLatitude(), here.getLongitude(), p.lat, p.lon, d);
                 away = formatDistance(d[0]);
             }
             ((TextView) v.findViewById(R.id.place_distance)).setText(away);
             return v;
+        }
+    }
+
+    private void initTts() {
+        try {
+            tts = new TextToSpeech(activity.getApplicationContext(), status -> {
+                if (status == TextToSpeech.SUCCESS && tts != null) {
+                    int res = tts.setLanguage(new Locale("id", "ID"));
+                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        tts.setLanguage(Locale.US);
+                    }
+                    tts.setSpeechRate(1.05f);
+                    ttsReady = true;
+                }
+            });
+        } catch (Throwable ignored) {
+            ttsReady = false;
+        }
+    }
+
+    private void checkVoicePrompt(Route.Progress p, Route.Maneuver next) {
+        if (p.next != spokenManeuver) {
+            spokenManeuver = p.next;
+            spokenStage = -1;
+        }
+        if (p.toNext <= 65 && spokenStage < 2) {
+            spokenStage = 2;
+            speak(next.instruction);
+        } else if (p.toNext <= 260 && p.toNext > 90 && spokenStage < 1) {
+            spokenStage = 1;
+            int rounded = Math.max(100, (int) (Math.round(p.toNext / 50.0) * 50));
+            speak("Dalam " + rounded + " meter, " + next.instruction);
+        } else if (spokenStage < 0 && p.toNext > 260) {
+            spokenStage = 0;
+            speak("Lanjut sejauh " + formatDistance(p.toNext).replace("km", "kilometer").replace("m", "meter") + ", lalu " + next.instruction);
+        }
+    }
+
+    private void speak(String text) {
+        if (text == null || text.trim().isEmpty()) return;
+        if (ttsReady && tts != null) {
+            android.os.Bundle params = new android.os.Bundle();
+            params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
+            params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
+            tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, "nav_" + SystemClock.elapsedRealtime());
+        } else {
+            try {
+                ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_MUSIC, 65);
+                tg.startTone(ToneGenerator.TONE_PROP_BEEP, 120);
+                handler.postDelayed(tg::release, 200);
+            } catch (Throwable ignored) {}
         }
     }
 }

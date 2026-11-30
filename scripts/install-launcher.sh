@@ -8,7 +8,7 @@ HOST="${HU_HOST:?set HU_HOST to the head unit IP}"
 DEV="$HOST:5555"
 cd "$(dirname "$0")/../launcher"
 export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"
-./gradlew --no-daemon -q assembleRelease
+#./gradlew --no-daemon -q assembleRelease
 
 adb connect "$DEV" >/dev/null
 adb -s "$DEV" install -r app/build/outputs/apk/release/app-release.apk

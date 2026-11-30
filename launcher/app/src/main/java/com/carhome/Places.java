@@ -23,12 +23,18 @@ final class Places {
         final String detail;
         final double lat;
         final double lon;
+        final boolean external;
 
         Place(String name, String detail, double lat, double lon) {
+            this(name, detail, lat, lon, false);
+        }
+
+        Place(String name, String detail, double lat, double lon, boolean external) {
             this.name = name;
             this.detail = detail;
             this.lat = lat;
             this.lon = lon;
+            this.external = external;
         }
     }
 

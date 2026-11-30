@@ -114,6 +114,33 @@
                 android:layout_gravity="bottom"
                 android:orientation="vertical">
 
+                <TextView
+                    android:id="@+id/net_status"
+                    android:background="#D93025"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:layout_marginBottom="6dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:paddingTop="3dp"
+                    android:paddingBottom="3dp"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    android:textColor="#FFFFFF"
+                    android:text="&#9679; Offline" />
+                <TextView
+                    android:id="@+id/net_debug"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:layout_marginBottom="6dp"
+                    android:textSize="10sp"
+                    android:textColor="#E0E0E0"
+                    android:shadowColor="#000000"
+                    android:shadowRadius="2"
+                    android:text="Menunggu cek..." />
+
                 <LinearLayout
                     android:id="@+id/weather"
                     android:layout_width="wrap_content"

@@ -1,12 +1,12 @@
 package com.carhome;
 
+import android.os.Build;
 import android.util.Log;
 
 import org.conscrypt.Conscrypt;
 
 import java.security.Security;
 
-/** Conscrypt as the first security provider: Android 7.1 stops at TLS 1.2, the routing servers need 1.3. */
 final class Tls {
 
     private static boolean installed;
@@ -15,7 +15,7 @@ final class Tls {
     }
 
     static void install() {
-        if (installed) return;
+        if (installed || Build.VERSION.SDK_INT >= 29) return;
         installed = true;
         try {
             Security.insertProviderAt(Conscrypt.newProvider(), 1);

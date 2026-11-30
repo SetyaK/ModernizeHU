@@ -38,12 +38,7 @@ public class MapView extends View {
     private final Paint pin = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path arrow = new Path();
     private final Path routePath = new Path();
-    private final LruCache<String, Bitmap> bitmaps = new LruCache<String, Bitmap>(CACHE_BYTES) {
-        @Override
-        protected int sizeOf(String key, Bitmap value) {
-            return value.getByteCount();
-        }
-    };
+    private final LruCache<String, Bitmap> bitmaps;
     private final Map<String, Long> failedAt = new HashMap<>();
 
     private MapTiles tiles;
@@ -75,7 +70,15 @@ public class MapView extends View {
     public MapView(Context context, AttributeSet attrs) {
         super(context, attrs);
         density = getResources().getDisplayMetrics().density;
-        tileSize = Math.round(512 * density);
+        float tileScale = Math.min(density, 1.75f);
+        tileSize = Math.round(512 * tileScale);
+        int cacheBytes = Math.max(CACHE_BYTES, Math.min(96 * 1024 * 1024, Math.round(CACHE_BYTES * tileScale * tileScale)));
+        bitmaps = new LruCache<String, Bitmap>(cacheBytes) {
+            @Override
+            protected int sizeOf(String key, Bitmap value) {
+                return value.getByteCount();
+            }
+        };
         halo.setColor(0x403E8BFF);
         ring.setColor(0xFFFFFFFF);
         core.setColor(0xFF3E8BFF);

@@ -1,6 +1,7 @@
 package com.carhome;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
@@ -17,6 +18,26 @@ import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
+import android.widget.FrameLayout;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.util.concurrent.TimeUnit;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import android.Manifest;
+import android.provider.Settings;
+import android.text.TextUtils;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -46,17 +67,15 @@ public class HomeActivity extends Activity {
     /** Dock tiles in order: package, label. Packages that are missing or disabled are skipped. */
     private static final String[][] DOCK = {
             {"com.google.android.apps.maps", "Maps"},
-            {"com.spotify.music", "Spotify"},
-            // NewPipe: Google no longer updates the YouTube app for Android 7.1.
-            {"org.schabi.newpipe", "YouTube"},
-            {"com.nwd.android.phone", "Phone"},
-            {"com.nwd.bt.music", "BT Music"},
-            {"com.android.car.setting", "Car"},
-            {"com.android.settings", "Settings"},
+            {"app.morphe.android.apps.youtube.music", "YT Music"},
+            {"app.morphe.android.youtube", "YouTube"},
+            {"com.nwd.radio", "Radio"},
+            {"com.android.car.setting", "Mobil"},
+            {"com.android.settings", "Setelan"},
     };
     private static final long DOCK_IDLE_MS = 10_000;
     /** Opened by the now-playing card while no media session is active. */
-    private static final String MUSIC_APP = "com.spotify.music";
+    private static final String MUSIC_APP = "app.morphe.android.apps.youtube.music";
     private static final String BT_MUSIC_APP = "com.nwd.bt.music";
 
     private static final String TAG = "Home";
@@ -71,7 +90,13 @@ public class HomeActivity extends Activity {
     private MediaController controller;
     private BtMusic btMusic;
     /** The card follows Bluetooth while the phone was the last thing playing, and before anything has. */
-    private boolean btLast = true;
+    private boolean btLast = false;
+    private TextView netBadge;
+    private TextView netDebug;
+    private boolean autoPlayPending = true;
+    private boolean permPromptShown = false;
+    private ConnectivityManager.NetworkCallback netCallback;
+    private String lastNetErr = "";
 
     private SongLookup songLookup;
     private String trackKey;
@@ -156,6 +181,10 @@ public class HomeActivity extends Activity {
         nowPlayingCard = findViewById(R.id.now_playing);
         speed = findViewById(R.id.speed);
         weatherRow = findViewById(R.id.weather);
+        netBadge = findViewById(R.id.net_status);
+        netDebug = findViewById(R.id.net_debug);
+        initNetStatusAndAutoPlay();
+        ensurePermissions();
         weatherIcon = findViewById(R.id.weather_icon);
         temperature = findViewById(R.id.temperature);
         condition = findViewById(R.id.condition);
@@ -228,6 +257,7 @@ public class HomeActivity extends Activity {
     protected void onDestroy() {
         unregisterReceiver(packagesChanged);
         btMusic.unregister();
+        handler.removeCallbacks(netCheckRunnable);
         handler.removeCallbacksAndMessages(null);
         dock.animate().cancel();
         songLookup.close();
@@ -418,7 +448,7 @@ public class HomeActivity extends Activity {
             startActivity(intent);
         } catch (ActivityNotFoundException | SecurityException e) {
             Log.w(TAG, "could not open " + intent.getComponent(), e);
-            Toast.makeText(this, R.string.cannot_open_app, Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, R.string.cannot_open_app, Toast.LENGTH_LONG).show();
         }
     }
 
@@ -524,9 +554,7 @@ public class HomeActivity extends Activity {
     }
 
     private boolean showingBt() {
-        if (btMusic.isPlaying()) btLast = true;
-        else if (isPlaying()) btLast = false;
-        return btLast;
+        return btLast && controller == null;
     }
 
     /** Starts a cover and lyrics lookup once the song has stayed the same for a moment. */
@@ -616,7 +644,7 @@ public class HomeActivity extends Activity {
     private final Runnable lyricsTicker = new Runnable() {
         @Override
         public void run() {
-            btMusic.syncWithAudio();
+            if (controller == null || btLast) btMusic.syncWithAudio();
             panel.setPosition(position());
             handler.postDelayed(this, 250);
         }
@@ -626,7 +654,7 @@ public class HomeActivity extends Activity {
     private final Runnable playStateTicker = new Runnable() {
         @Override
         public void run() {
-            btMusic.syncWithAudio();
+            if (controller == null || btLast) btMusic.syncWithAudio();
             handler.postDelayed(this, 1000);
         }
     };
@@ -711,5 +739,311 @@ public class HomeActivity extends Activity {
             ((TextView) v.findViewById(R.id.label)).setText(app.label);
             return v;
         }
+    
+    }
+
+    private void setDebugLine(String text) {
+        runOnUiThread(() -> {
+            if (netDebug != null) netDebug.setText(text);
+        });
+    }
+
+    private final Runnable netCheckRunnable = new Runnable() {
+        @Override
+        public void run() {
+            new Thread(() -> {
+                long t0 = System.currentTimeMillis();
+                boolean online = false;
+                String info = "";
+
+                try {
+                    ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+                    if (cm != null) {
+                        Network active = cm.getActiveNetwork();
+                        NetworkCapabilities caps = active != null ? cm.getNetworkCapabilities(active) : null;
+                        if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                            online = true;
+                            info = "OK: Validated (" + (System.currentTimeMillis() - t0) + "ms)";
+                        }
+                    }
+                } catch (Exception ignored) {}
+
+                if (!online) {
+                    String[][] targets = {
+                        {"CF-204", "http://cp.cloudflare.com/generate_204"},
+                        {"G-204", "http://connectivitycheck.gstatic.com/generate_204"}
+                    };
+                    for (String[] t : targets) {
+                        setDebugLine("Cek " + t[0] + "...");
+                        try {
+                            HttpURLConnection c = (HttpURLConnection) new URL(t[1]).openConnection();
+                            c.setRequestMethod("GET");
+                            c.setInstanceFollowRedirects(false);
+                            c.setConnectTimeout(1500);
+                            c.setReadTimeout(1500);
+                            c.setUseCaches(false);
+                            int code = c.getResponseCode();
+                            c.disconnect();
+                            if (code == 204 || code == 200) {
+                                online = true;
+                                info = "OK: " + t[0] + " (" + (System.currentTimeMillis() - t0) + "ms)";
+                                break;
+                            } else {
+                                info = t[0] + ": HTTP " + code;
+                            }
+                        } catch (Exception e) {
+                            info = t[0] + ": " + e.getClass().getSimpleName();
+                        }
+                    }
+                }
+
+                final boolean isOnline = online;
+                final String finalInfo = info;
+                runOnUiThread(() -> {
+                    if (netDebug != null) netDebug.setText(finalInfo);
+                    updateNetBadge(isOnline);
+                    if (isOnline) {
+                        if (autoPlayPending) {
+                            autoPlayPending = false;
+                            triggerMorphePlayInBackground();
+                        }
+                        handler.removeCallbacks(netCheckRunnable);
+                        handler.postDelayed(netCheckRunnable, 30_000);
+                    } else {
+                        autoPlayPending = true;
+                        handler.removeCallbacks(netCheckRunnable);
+                        handler.postDelayed(netCheckRunnable, 3_000);
+                    }
+                });
+            }).start();
+        }
+    };
+
+    private void initNetStatusAndAutoPlay() {
+        updateNetBadge(false);
+        setDebugLine("Menunggu Wi-Fi...");
+        if (netBadge != null) {
+            netBadge.setOnClickListener(v -> {
+                setDebugLine("Cek manual...");
+                handler.removeCallbacks(netCheckRunnable);
+                handler.post(netCheckRunnable);
+            });
+        }
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm != null && netCallback == null) {
+                netCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(Network network) {
+                        setDebugLine("Wi-Fi tersambung, cek...");
+                        handler.removeCallbacks(netCheckRunnable);
+                        handler.post(netCheckRunnable);
+                    }
+
+                    @Override
+                    public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                            handler.removeCallbacks(netCheckRunnable);
+                            handler.post(netCheckRunnable);
+                        }
+                    }
+
+                    @Override
+                    public void onLost(Network network) {
+                        autoPlayPending = true;
+                        runOnUiThread(() -> {
+                            updateNetBadge(false);
+                            setDebugLine("Wi-Fi terputus");
+                        });
+                    }
+                };
+                NetworkRequest req = new NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .build();
+                cm.registerNetworkCallback(req, netCallback);
+            }
+        } catch (Exception ignored) {}
+
+        handler.removeCallbacks(netCheckRunnable);
+        handler.post(netCheckRunnable);
+    }
+
+    private void updateNetBadge(boolean online) {
+        if (netBadge == null) return;
+        float d = getResources().getDisplayMetrics().density;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(12 * d);
+        if (online) {
+            bg.setColor(0xFF1E8E3E);
+            netBadge.setText("\u25CF Online");
+        } else {
+            bg.setColor(0xFFD93025);
+            netBadge.setText("\u25CF Offline");
+        }
+        netBadge.setTextColor(0xFFFFFFFF);
+        netBadge.setBackground(bg);
+    }
+
+    private void dispatchPlayKeyOnly() {
+        AudioManager am = getSystemService(AudioManager.class);
+        if (am == null) return;
+        long now = SystemClock.uptimeMillis();
+        am.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, 0));
+        am.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY, 0));
+    }
+
+    private boolean hasLocationAccess() {
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasNotificationAccess() {
+        String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+        if (TextUtils.isEmpty(flat)) return false;
+        String me = new ComponentName(this, MediaListener.class).flattenToString();
+        return flat.contains(me) || flat.contains(getPackageName());
+    }
+
+    private void ensurePermissions() {
+        if (permPromptShown) return;
+        permPromptShown = true;
+
+        if (!hasLocationAccess()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Izin Lokasi Diperlukan")
+                    .setMessage("Car Home membutuhkan izin lokasi untuk menampilkan peta, kecepatan, cuaca, dan jadwal salat.")
+                    .setCancelable(false)
+                    .setPositiveButton("Izinkan Lokasi", (d, w) -> requestPermissions(new String[]{
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION
+                    }, 101))
+                    .setNegativeButton("Nanti", (d, w) -> checkNotificationPermissionDialog())
+                    .show();
+        } else {
+            checkNotificationPermissionDialog();
+        }
+    }
+
+    private void checkNotificationPermissionDialog() {
+        if (hasNotificationAccess()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Izin Akses Notifikasi")
+                .setMessage("Aktifkan Akses Notifikasi untuk \"Car Home\" pada layar berikutnya agar launcher dapat memutar dan membaca judul lagu Morphe Music secara otomatis.")
+                .setCancelable(false)
+                .setPositiveButton("Buka Pengaturan", (d, w) -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+                    } catch (Exception ignored) {}
+                })
+                .setNegativeButton("Nanti", null)
+                .show();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 101) {
+            if (hasLocationAccess() && location != null) {
+                try { location.start(); } catch (Exception ignored) {}
+            }
+            handler.postDelayed(this::checkNotificationPermissionDialog, 300);
+        }
+    }
+
+    private void returnToLauncher() {
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN);
+            home.addCategory(Intent.CATEGORY_HOME);
+            home.setPackage(getPackageName());
+            home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            startActivity(home);
+        } catch (Exception ignored) {}
+
+        Intent self = new Intent(HomeActivity.this, HomeActivity.class);
+        self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(self);
+    }
+
+    private boolean syncAndCheckMorphePlaying() {
+        btLast = false;
+        if (!hasNotificationAccess()) {
+            setDebugLine("Menunggu izin Akses Notifikasi...");
+            return false;
+        }
+        try {
+            List<MediaController> active = sessions.getActiveSessions(listener);
+            for (MediaController mc : active) {
+                if (MUSIC_APP.equals(mc.getPackageName())) {
+                    if (controller != mc) setController(mc);
+                    PlaybackState s = mc.getPlaybackState();
+                    boolean playing = s != null && s.getState() == PlaybackState.STATE_PLAYING;
+                    if (!playing) {
+                        mc.getTransportControls().play();
+                    }
+                    render();
+                    return playing;
+                }
+            }
+            pickController(active);
+        } catch (Exception ignored) {}
+        return isPlaying();
+    }
+
+    private void triggerMorphePlayInBackground() {
+        // Jangan buka Morphe sebelum izin Akses Notifikasi diberikan
+        if (!hasNotificationAccess()) {
+            autoPlayPending = true;
+            setDebugLine("Tahan auto-play: aktifkan Akses Notifikasi");
+            return;
+        }
+
+        btLast = false;
+        boolean hasMorpheSession = false;
+        try {
+            for (MediaController mc : sessions.getActiveSessions(listener)) {
+                if (MUSIC_APP.equals(mc.getPackageName())) {
+                    hasMorpheSession = true;
+                    setController(mc);
+                    mc.getTransportControls().play();
+                    render();
+                    break;
+                }
+            }
+        } catch (Exception ignored) {}
+
+        if (hasMorpheSession) {
+            handler.postDelayed(() -> {
+                if (!syncAndCheckMorphePlaying()) dispatchPlayKeyOnly();
+            }, 1000);
+            return;
+        }
+
+        // Cold start Morphe Music lalu otomatis kembali ke HomeActivity begitu lagu berjalan
+        Intent launch = pm.getLaunchIntentForPackage(MUSIC_APP);
+        if (launch == null) {
+            dispatchPlayKeyOnly();
+            return;
+        }
+        launch(launch);
+
+        Runnable fastPoll = new Runnable() {
+            int tries = 0;
+            @Override
+            public void run() {
+                boolean playing = syncAndCheckMorphePlaying();
+                if (playing) {
+                    handler.postDelayed(HomeActivity.this::returnToLauncher, 600);
+                    return;
+                }
+                if (tries++ >= 24) {
+                    returnToLauncher();
+                    return;
+                }
+                if (tries % 3 == 0) dispatchPlayKeyOnly();
+                handler.postDelayed(this, 500);
+            }
+        };
+        handler.postDelayed(fastPoll, 1200);
     }
 }
